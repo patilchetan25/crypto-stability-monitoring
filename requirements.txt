@@ -1,0 +1,15 @@
+pandas
+numpy
+requests
+httpx
+fastapi
+uvicorn[standard]
+python-dotenv
+pydantic>=2.6
+streamlit
+streamlit-autorefresh
+matplotlib
+plotly
+openai
+cryptography
+pytest
