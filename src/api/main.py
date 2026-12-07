@@ -1,104 +1,110 @@
 """
-FastAPI app exposing metrics, risk scores, PoR verification, and a placeholder AI summary.
+FastAPI service over the same repository the dashboard reads.
+
+    uvicorn src.api.main:app --reload
 """
 
 from __future__ import annotations
 
-import json
-from pathlib import Path
-from typing import List
+from datetime import UTC, datetime, timedelta
+from functools import lru_cache
+from typing import Literal
 
-import pandas as pd
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi.responses import JSONResponse
 
-from src.api.schemas import AiSummary, Metric, PorRootResponse, PorVerifyRequest, PorVerifyResponse, Risk
+from src import settings
+from src.api.schemas import (
+    AlertOut,
+    CoinLatest,
+    Coverage,
+    HistoryPoint,
+    PorLatest,
+    PorVerifyRequest,
+    PorVerifyResponse,
+    Score,
+    Tick,
+)
 from src.por.merkle import hash_leaf, verify_proof
-from src.ai_agent.generator import generate_summary
+from src.storage.repo import Repository
 
-DATA_METRICS = Path("data/processed/metrics.parquet")
-DATA_RISK = Path("data/processed/risk_scores.parquet")
-POR_JSON = Path("data/processed/por_demo.json")
-
-app = FastAPI(title="Stablecoin Risk Monitoring API", version="0.1.0")
+app = FastAPI(title="Stablecoin Risk Monitoring API", version="1.0.0")
+RANGES = {"24h": timedelta(hours=24), "7d": timedelta(days=7), "30d": timedelta(days=30)}
 
 
-def _require_file(path: Path) -> None:
-    if not path.exists():
-        raise HTTPException(status_code=404, detail=f"Required data not found: {path}")
+@lru_cache(maxsize=1)
+def get_repo() -> Repository:
+    return Repository()
+
+
+def _check_coin(coin: str) -> None:
+    if coin not in settings.COIN_IDS:
+        raise HTTPException(status_code=404, detail=f"unknown coin '{coin}'; expected one of {list(settings.COIN_IDS)}")
+
+
+def _stale_since(repo: Repository) -> datetime | None:
+    last = repo.last_update()
+    if last is None or datetime.now(UTC) - last > timedelta(minutes=settings.STALE_AFTER_MIN):
+        return last
+    return None
 
 
 @app.get("/health")
-def health():
-    return {"status": "ok"}
+def health(repo: Repository = Depends(get_repo)):
+    last = repo.last_update()
+    return {"status": "ok", "last_update": last, "stale": _stale_since(repo) is not None or last is None}
 
 
-@app.get("/metrics", response_model=List[Metric])
-def get_metrics():
-    _require_file(DATA_METRICS)
-    df = pd.read_parquet(DATA_METRICS)
-    if df.empty:
-        raise HTTPException(status_code=404, detail="No metrics available.")
-    latest = (
-        df.sort_values("fetched_at")
-        .groupby("id", as_index=False)
-        .tail(1)
-        .reset_index(drop=True)
+@app.get("/v1/coins/{coin}/latest", response_model=CoinLatest)
+def coin_latest(coin: str, repo: Repository = Depends(get_repo)):
+    _check_coin(coin)
+    last = repo.last_update()
+    if last is None or _stale_since(repo) is not None:
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "data is stale", "stale_since": last.isoformat() if last else None},
+        )
+    ticks = repo.latest_ticks(coin)
+    scores = repo.latest_scores(coin)
+    reserves = repo.latest_reserves(coin)
+    return CoinLatest(
+        coin=coin,
+        symbol=settings.SYMBOLS[coin],
+        ticks=[Tick(**r) for r in ticks.to_dict("records")],
+        score=Score(**scores.iloc[0].to_dict()) if not scores.empty else None,
+        coverage=Coverage(**reserves.iloc[0].to_dict()) if not reserves.empty else None,
     )
-    return latest.to_dict(orient="records")
 
 
-@app.get("/risk", response_model=List[Risk])
-def get_risk():
-    _require_file(DATA_RISK)
-    df = pd.read_parquet(DATA_RISK)
+@app.get("/v1/coins/{coin}/history", response_model=list[HistoryPoint])
+def coin_history(coin: str, range: Literal["24h", "7d", "30d"] = "24h", repo: Repository = Depends(get_repo)):
+    _check_coin(coin)
+    since = datetime.now(UTC) - RANGES[range]
+    scores = repo.scores(since=since, coin=coin)
+    return [HistoryPoint(time=r["computed_at"], score=r["score"], level=r["level"]) for r in scores.to_dict("records")]
+
+
+@app.get("/v1/por/{coin}/latest", response_model=PorLatest)
+def por_latest(coin: str, repo: Repository = Depends(get_repo)):
+    _check_coin(coin)
+    df = repo.latest_reserves(coin)
     if df.empty:
-        raise HTTPException(status_code=404, detail="No risk scores available.")
-    latest = (
-        df.sort_values("fetched_at")
-        .groupby("id", as_index=False)
-        .tail(1)
-        .reset_index(drop=True)
-    )
-    return latest[["id", "risk_score", "risk_reasons", "fetched_at"]].to_dict(orient="records")
+        raise HTTPException(status_code=404, detail="no reserve snapshot yet")
+    r = df.iloc[0].to_dict()
+    return PorLatest(**r, record_count=len(r["records"]))
 
 
-@app.get("/por/root", response_model=PorRootResponse)
-def get_por_root():
-    _require_file(POR_JSON)
-    data = json.loads(POR_JSON.read_text())
-    return {"root": data["root"], "record_count": len(data.get("records", []))}
-
-
-@app.post("/por/verify", response_model=PorVerifyResponse)
-def post_por_verify(payload: PorVerifyRequest):
+@app.post("/v1/por/verify", response_model=PorVerifyResponse)
+def por_verify(payload: PorVerifyRequest):
     try:
-        leaf = hash_leaf(payload.record)
-    except Exception as exc:  # narrow enough for user input issues
-        raise HTTPException(status_code=400, detail=f"Invalid record format: {exc}")
-    try:
-        verified = verify_proof(leaf, payload.proof, bytes.fromhex(payload.root))
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Verification failed: {exc}")
-    return {"verified": bool(verified)}
+        root = bytes.fromhex(payload.root.removeprefix("0x"))
+        ok = verify_proof(hash_leaf(payload.record), payload.proof, root)
+    except (ValueError, KeyError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail=f"malformed proof or root: {exc}") from exc
+    return PorVerifyResponse(verified=ok)
 
 
-@app.get("/ai/summary", response_model=AiSummary)
-def get_ai_summary():
-    _require_file(DATA_RISK)
-    df = pd.read_parquet(DATA_RISK)
-    if df.empty:
-        raise HTTPException(status_code=404, detail="No risk scores available.")
-    latest = (
-        df.sort_values("fetched_at")
-        .groupby("id", as_index=False)
-        .tail(1)
-        .reset_index(drop=True)
-    )
-    summary = generate_summary(latest)
-    return {"summary": summary, "generated_from": latest["id"].tolist()}
-
-
-# Convenience root
-@app.get("/")
-def root():
-    return {"message": "Stablecoin Risk Monitoring API", "endpoints": ["/metrics", "/risk", "/por/root", "/por/verify", "/ai/summary"]}
+@app.get("/v1/alerts", response_model=list[AlertOut])
+def list_alerts(since: datetime | None = Query(default=None), repo: Repository = Depends(get_repo)):
+    since = since or datetime.now(UTC) - timedelta(days=7)
+    return [AlertOut(**r) for r in repo.alerts(since=since).to_dict("records")]

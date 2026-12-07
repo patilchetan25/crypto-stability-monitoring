@@ -1,0 +1,62 @@
+# Local stack: Postgres + collector worker + Streamlit UI + FastAPI.
+#   docker compose up --build
+# UI: http://localhost:8501   API: http://localhost:8000/docs
+
+# Shared settings. Only the worker builds the image; ui/api reuse it.
+x-app: &app
+  image: stablecoin-monitor:local
+  pull_policy: never
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    DATABASE_URL: postgresql://monitor:monitor@db:5432/monitor
+  depends_on:
+    db:
+      condition: service_healthy
+  restart: unless-stopped
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: monitor
+      POSTGRES_PASSWORD: monitor
+      POSTGRES_DB: monitor
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U monitor"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  worker:
+    <<: *app
+    pull_policy: build
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    command: ["python", "-m", "src.worker"]
+
+  ui:
+    <<: *app
+    environment:
+      DATABASE_URL: postgresql://monitor:monitor@db:5432/monitor
+      UI_SELF_COLLECT: "false"
+    ports:
+      - "8501:8501"
+
+  api:
+    <<: *app
+    command: ["uvicorn", "src.api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  pgdata:

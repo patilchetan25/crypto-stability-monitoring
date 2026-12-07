@@ -1,425 +1,356 @@
 """
-Streamlit dashboard for Stablecoin Risk Monitoring & PoR demo.
-Run from project root:
+Stablecoin Risk Monitor dashboard.
+
     streamlit run app/app.py
+
+Answers one question: is any tracked stablecoin at risk of depegging or being
+under-reserved right now?
 """
 
 from __future__ import annotations
 
 import json
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Optional
 
 import pandas as pd
-import plotly.express as px
 import streamlit as st
-from streamlit_autorefresh import st_autorefresh
 
 # Ensure src/ is importable when running via `streamlit run app/app.py`
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src import config
-from src.ai_agent.generator import generate_summary
-from src.por.collector import start_por_collector_once
-from src.por.historical_storage import history as por_history
-from src.por.historical_storage import latest_by_coin as por_latest_by_coin
-from src.por.framework import build_coin_risk_assessments
-from src.scheduler import start_collector_once
-from src.storage import clear_history, fetch_history
-from src.metrics import compute_metrics
-from src.risk_engine import score_dataframe
+import data  # noqa: E402
+from components import charts  # noqa: E402
+from components.format import fmt_age, fmt_ratio, fmt_usd  # noqa: E402
+from components.kpi_card import kpi_card  # noqa: E402
+from src import settings  # noqa: E402
+from src.por.merkle import hash_leaf, proof_for, verify_proof  # noqa: E402
+
+st.set_page_config(page_title="Stablecoin Risk Monitor", page_icon="🛡️", layout="wide")
+
+SOURCE_LABELS = {
+    "coingecko": "CoinGecko",
+    "defillama": "DefiLlama",
+    "chainlink": "Chainlink",
+    "defillama_supply": "DefiLlama supply",
+}
 
 
-def latest_per_asset(df: pd.DataFrame, time_col: str = "fetched_at") -> pd.DataFrame:
-    return (
-        df.sort_values(time_col)
-        .groupby("coin", as_index=False)
-        .tail(1)
-        .reset_index(drop=True)
+# ---------------------------------------------------------------- header + filters
+top = st.container(horizontal=True, vertical_alignment="bottom")
+top.title("Stablecoin Risk Monitor", anchor=False)
+coin_symbol = top.segmented_control("Coin", list(settings.SYMBOLS.values()), default="USDT", required=True, key="coin")
+range_key = top.segmented_control("Range", list(data.RANGES), default="24h", required=True, key="range")
+coin = {v: k for k, v in settings.SYMBOLS.items()}[coin_symbol]
+
+
+def build_cards(scores: pd.DataFrame, peg: pd.DataFrame, reserves: pd.DataFrame, ticks: pd.DataFrame) -> list[dict]:
+    ago = data.score_24h_ago()
+    history = data.score_history(range_key)
+    cards = []
+    for c in settings.COINS:
+        s = scores[scores["coin"] == c.id]
+        r = reserves[reserves["coin"] == c.id]
+        p = peg[peg["coin"] == c.id]
+        primary = ticks[(ticks["coin"] == c.id) & (ticks["source"] == "coingecko")] if not ticks.empty else ticks
+        card = {"symbol": c.symbol, "score": None}
+        if not s.empty:
+            row = s.iloc[0]
+            card.update(
+                score=row["score"],
+                level=row["level"],
+                confidence=row["confidence"],
+                reasons=row["reasons"],
+                delta_24h=None if ago.get(c.id) is None else row["score"] - ago[c.id],
+                score_spark=history.get(c.id, []),
+            )
+        if not p.empty:
+            card["peg_pct"] = p["peg_pct"].iloc[-1]
+        if not r.empty:
+            card.update(coverage=r.iloc[0]["coverage_ratio"], coverage_mock=bool(r.iloc[0]["is_mock"]))
+        if not primary.empty and primary.iloc[0]["market_cap"]:
+            card["liquidity"] = primary.iloc[0]["volume_24h"] / primary.iloc[0]["market_cap"]
+        cards.append(card)
+    return cards
+
+
+def status_banner(scores: pd.DataFrame, last: datetime | None) -> None:
+    if last is None:
+        st.info("No data collected yet. Run `python -m src.worker --once`, or wait for the first collection cycle.")
+        return
+    if datetime.now(UTC) - last > timedelta(minutes=settings.STALE_AFTER_MIN):
+        st.warning(f"Data is stale: last successful update {fmt_age(last)}. The collector may be down.", icon="⏱️")
+    if scores.empty:
+        return
+    high = scores[scores["level"] == "HIGH"]["symbol"].tolist()
+    med = scores[scores["level"] == "MEDIUM"]["symbol"].tolist()
+    if high:
+        st.error(f"**{', '.join(high)} at HIGH risk.** Check the drivers below.", icon="🚨")
+    elif med:
+        st.warning(f"**{', '.join(med)} showing elevated risk.** Others stable.", icon="⚠️")
+    else:
+        st.success(f"**All {len(scores)} stablecoins healthy.** Pegs and buffers within normal range.", icon="✅")
+
+
+def overview_tab(scores, peg, reserves) -> None:
+    p = settings.params()
+    left, right = st.columns([3, 2])
+    with left:
+        title, fig = charts.peg_trend(peg, peg_med=0.2, peg_high=0.5)
+        st.subheader(title, anchor=False)
+        st.caption(f"Deviation from $1, median across sources · last {range_key}")
+        st.plotly_chart(fig, key="peg")
+    with right:
+        title, fig = charts.risk_breakdown(scores)
+        st.subheader(title, anchor=False)
+        st.caption("Points each factor adds to the risk score")
+        st.plotly_chart(fig, key="breakdown")
+
+    left, right = st.columns([3, 2])
+    hist = data.reserve_history(coin, range_key)
+    latest = reserves[reserves["coin"] == coin]
+    is_mock = not latest.empty and bool(latest.iloc[0]["is_mock"])
+    with left:
+        title, fig = charts.coverage_trend(hist, healthy=p["normalization"]["coverage_healthy"])
+        st.subheader(f"{coin_symbol}: {title}", anchor=False)
+        if is_mock:
+            st.badge("SIMULATED reserves (no attestation loaded)", color="gray", icon=":material/science:")
+        st.plotly_chart(fig, key="coverage")
+    with right:
+        comp = latest.iloc[0]["composition"] if not latest.empty else {}
+        title, fig = charts.composition(comp)
+        st.subheader(f"{coin_symbol}: {title}", anchor=False)
+        if not latest.empty:
+            snap = latest.iloc[0]
+            st.caption(f"Total reserves {fmt_usd(snap['total_reserves'])} vs liabilities {fmt_usd(snap['total_liabilities'])}")
+        st.plotly_chart(fig, key="composition")
+
+    left, right = st.columns([3, 2])
+    with left:
+        al = data.alerts(range_key)
+        st.subheader(f"{len(al)} alerts in the last {range_key}" if len(al) else f"No alerts in the last {range_key}", anchor=False)
+        st.caption("Raised on risk-level changes, price-source divergence and real reserve anomalies")
+        if not al.empty:
+            st.dataframe(
+                al[["created_at", "symbol", "severity", "kind", "message"]],
+                hide_index=True,
+                height=260,
+                column_config={
+                    "created_at": st.column_config.DatetimeColumn("Time (UTC)", format="MMM D, HH:mm"),
+                    "symbol": "Coin",
+                    "severity": "Severity",
+                    "kind": "Type",
+                    "message": st.column_config.TextColumn("Details", width="large"),
+                },
+            )
+    with right:
+        with st.expander("AI risk summary", expanded=True, icon=":material/smart_toy:"):
+            if scores.empty:
+                st.write("No scores yet.")
+            else:
+                key = scores[["coin", "level", "score"]].round(0).to_json()
+                st.markdown(data.ai_summary(key, scores))
+                st.caption("LLM summary if OPENAI_API_KEY is set, otherwise rule-based. Not financial advice.")
+
+
+def por_tab(reserves: pd.DataFrame) -> None:
+    latest = reserves[reserves["coin"] == coin]
+    if latest.empty:
+        st.info("No reserve snapshot for this coin yet.")
+        return
+    snap = latest.iloc[0]
+    records = snap["records"]
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Coverage", fmt_ratio(snap["coverage_ratio"]), border=True)
+    c2.metric("Reserves", fmt_usd(snap["total_reserves"]), border=True)
+    c3.metric("Liabilities", fmt_usd(snap["total_liabilities"]), border=True)
+    c4.metric("On-chain supply", fmt_usd(snap["circulating_supply"]), border=True, help="Live circulating supply from DefiLlama")
+    if snap["is_mock"]:
+        st.warning(
+            "Reserves are **simulated** around the real on-chain supply because no issuer attestation is loaded for this coin. "
+            "Add a row to `data/reference/attestations.csv` to use real figures.",
+            icon=":material/science:",
+        )
+
+    st.subheader("Merkle commitment", anchor=False)
+    st.caption(f"{len(records)} reserve records · as of {snap['attested_at']:%Y-%m-%d %H:%M} UTC · RFC 6962 hashing")
+    st.code(snap["merkle_root"], language=None)
+
+    left, right = st.columns(2)
+    with left:
+        st.markdown("**Reserve records (leaves)**")
+        st.dataframe(
+            pd.DataFrame(records).drop(columns=["coin", "as_of"], errors="ignore"),
+            height=280,
+            column_config={"amount_usd": st.column_config.NumberColumn("Amount (USD)", format="dollar")},
+        )
+    with right:
+        st.markdown("**Verify a record's inclusion**")
+        mode = st.segmented_control(
+            "Record", ["Pick from list", "Paste my own"], default="Pick from list", required=True, label_visibility="collapsed"
+        )
+        if mode == "Pick from list":
+            idx = st.number_input("Leaf index", 0, len(records) - 1, 0)
+            record, proof = records[idx], proof_for(records, idx)
+            st.json(record)
+        else:
+            record_text = st.text_area("Record JSON", json.dumps(records[0]), height=100)
+            proof_text = st.text_area("Proof JSON", json.dumps(proof_for(records, 0)), height=100)
+            try:
+                record, proof = json.loads(record_text), json.loads(proof_text)
+            except json.JSONDecodeError as exc:
+                st.error(f"Invalid JSON: {exc}")
+                return
+        with st.popover("Show proof path"):
+            st.json(proof)
+        if st.button("Verify against root", type="primary"):
+            ok = verify_proof(hash_leaf(record), proof, bytes.fromhex(snap["merkle_root"].removeprefix("0x")))
+            (st.success if ok else st.error)("✅ Record is included in this snapshot" if ok else "❌ Proof does not match the root")
+
+    st.subheader("Snapshot history", anchor=False)
+    hist = data.reserve_history(coin, range_key)
+    if not hist.empty:
+        st.dataframe(
+            hist.sort_values("ingested_at", ascending=False).head(50)[
+                ["ingested_at", "source", "coverage_ratio", "total_reserves", "merkle_root"]
+            ],
+            hide_index=True,
+            column_config={
+                "ingested_at": st.column_config.DatetimeColumn("Time (UTC)", format="MMM D, HH:mm"),
+                "coverage_ratio": st.column_config.NumberColumn("Coverage", format="%.4f×"),
+                "total_reserves": st.column_config.NumberColumn("Reserves", format="compact"),
+            },
+        )
+
+
+def methodology_tab() -> None:
+    p = settings.params()
+    st.subheader(f"Risk score ({p['scorer_version']})", anchor=False)
+    w = p["weights"]
+    st.latex(
+        rf"\text{{score}} = {w['peg']}\,f_{{peg}} + {w['coverage']}\,f_{{coverage}} + {w['volatility']}\,f_{{vol}} + "
+        rf"{w['liquidity']}\,f_{{liq}} + {w['anomaly']}\,f_{{divergence}}"
+    )
+    n, crit, lv = p["normalization"], p["critical"], p["levels"]
+    st.markdown(
+        f"""
+Each factor is scaled to 0–1:
+
+| Factor | 0 when | 1 when |
+|---|---|---|
+| Peg | price = $1 | \\|deviation\\| ≥ {n["peg_pct"]}% |
+| Coverage | ≥ {n["coverage_healthy"]}× | ≤ {n["coverage_floor"]}× (real attestations only) |
+| Volatility | flat | return std ≥ {n["volatility"]} |
+| Liquidity | volume/mcap ≥ {n["liquidity_healthy"]:.1%} | no volume |
+| Divergence | sources agree | spread ≥ {n["divergence_pct"]}% |
+
+* Missing factors are dropped and the rest rescaled; confidence is marked **low**.
+* A peg move ≥ {crit["peg_pct"]}% or real coverage < {crit["coverage"]}× forces the score to at least {crit["score"]}.
+* Levels: **LOW** < {lv["medium"]} ≤ **MEDIUM** < {lv["high"]} ≤ **HIGH**.
+"""
+    )
+
+    st.subheader("Backtest on real depegs", anchor=False)
+    bt = data.backtest_results()
+    if not bt.empty:
+        bt["result"] = bt.apply(_backtest_verdict, axis=1)
+        st.dataframe(
+            bt[["name", "kind", "max_abs_peg_pct", "onset", "first_high", "lag_hours", "high_rate", "max_score", "result"]],
+            hide_index=True,
+            column_config={
+                "name": "Window",
+                "kind": "Type",
+                "onset": st.column_config.DatetimeColumn("≥1% depeg at", format="YYYY-MM-DD HH:mm"),
+                "first_high": st.column_config.DatetimeColumn("First HIGH at", format="YYYY-MM-DD HH:mm"),
+                "max_abs_peg_pct": st.column_config.NumberColumn("Max |peg| %", format="%.2f"),
+                "lag_hours": st.column_config.NumberColumn("Lag (h)", format="%.1f", help="Negative = flagged before the 1% onset"),
+                "high_rate": st.column_config.NumberColumn("HIGH share", format="percent"),
+                "max_score": st.column_config.NumberColumn("Max score", format="%.0f"),
+                "result": "Gate",
+            },
+        )
+        st.caption("Hourly DefiLlama prices; only peg and volatility are available historically. Gate enforced in CI.")
+
+    st.subheader("Data sources", anchor=False)
+    health = data.source_health()
+    rows = [
+        ("CoinGecko", "price, 24h volume, market cap", "coingecko"),
+        ("DefiLlama", "aggregated price, circulating supply", "defillama"),
+        ("Chainlink", "on-chain USD oracle (Ethereum)", "chainlink"),
+        ("Issuer attestations", "reserves & composition (manual CSV)", None),
+    ]
+    table = []
+    for name, provides, key in rows:
+        h = health[health["source"] == key] if key and not health.empty else pd.DataFrame()
+        status = "–" if h.empty else ("✅ ok" if h.iloc[0]["ok"] else f"❌ {h.iloc[0]['error'][:60]}")
+        latency = "" if h.empty else f"{h.iloc[0]['latency_ms']} ms"
+        table.append({"Source": name, "Provides": provides, "Last run": status, "Latency": latency})
+    st.dataframe(pd.DataFrame(table), hide_index=True)
+
+    st.subheader("Limitations", anchor=False)
+    st.markdown(
+        """
+* Reserve figures are **simulated** unless an attestation row exists; simulated coverage is never used in the score.
+* Attestations are point-in-time and lag by weeks; on-chain supply is live.
+* Free-tier APIs: data refreshes every ~5 minutes in production.
+* This is a monitoring tool, **not financial advice**.
+"""
     )
 
 
-def section_header(title: str):
-    st.markdown(f"### {title}")
+def _backtest_verdict(r) -> str:
+    gate = settings.params()["backtest_gate"]
+    if r["kind"] == "depeg":
+        return "✅ detected" if r["lag_hours"] is not None and r["lag_hours"] <= gate["max_detection_lag_hours"] else "❌ missed"
+    if r["kind"] == "calm":
+        return "✅ quiet" if r["high_rate"] <= gate["max_false_alert_rate"] else "❌ noisy"
+    return "✅ elevated" if r["max_score"] >= settings.params()["levels"]["medium"] else "❌ not elevated"
 
 
-def format_ts(ts: pd.Series) -> pd.Series:
-    """Format timestamps nicely in local time (America/New_York)."""
-    return (
-        pd.to_datetime(ts, utc=True, errors="coerce")
-        .dt.tz_convert("America/New_York")
-        .dt.strftime("%b %d, %I:%M %p")
-    )
-
-
-def filter_history_window(df: pd.DataFrame, window_label: str) -> pd.DataFrame:
-    if df.empty or window_label == "All":
-        return df
-    now = pd.Timestamp.now(tz="UTC")
-    mapping = {"1m": 1, "5m": 5, "15m": 15, "1h": 60}
-    mins = mapping.get(window_label)
-    if mins is None:
-        return df
-    cutoff = now - pd.Timedelta(minutes=mins)
-    return df[df["fetched_at"] >= cutoff]
-
-
-def apply_chart_theme(fig, y_title: str):
-    # Only line/scatter-like traces support `line.shape`; bar traces do not.
-    fig.update_traces(line={"width": 2.2, "shape": "spline"}, selector={"type": "scatter"})
-    fig.update_traces(line={"width": 2.2, "shape": "spline"}, selector={"type": "scattergl"})
-    fig.update_layout(
-        yaxis_title=y_title,
-        template="plotly_dark",
-        legend_title_text="Coin",
-        margin={"l": 20, "r": 20, "t": 50, "b": 30},
-        hovermode="x unified",
-    )
-
-
-def format_risk_value(value) -> str:
-    """Safe formatter for risk_score values shown in metric cards."""
-    if value is None or pd.isna(value):
-        return "LOW CONFIDENCE"
-    if isinstance(value, str):
-        return value.upper()
-    if isinstance(value, (int, float)):
-        return f"{value:.2f}" if isinstance(value, float) else str(value)
-    return str(value)
-
-
-def format_risk_help(value) -> Optional[str]:
-    """Safe formatter for metric help text. Streamlit expects str or None."""
-    if value is None or pd.isna(value):
-        return "ESTIMATED RISK (partial dataset)"
-    text = str(value).strip()
-    return text if text else "ESTIMATED RISK (partial dataset)"
-
-
-def enforce_latest_risk_schema(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Ensure UI-required columns always exist to prevent KeyError at render time.
-    """
-    out = df.copy() if df is not None else pd.DataFrame()
-    defaults = {
-        "coin": "unknown",
-        "risk_score": "LOW CONFIDENCE",
-        "risk_reasons": "ESTIMATED RISK (partial dataset)",
-        # Accept either risk_reasons or risk_reason from upstream and normalize.
-        "risk_reason": "ESTIMATED RISK (partial dataset)",
-        "reserve_status": "UNKNOWN",
-        "fetched_at": pd.Timestamp.now(tz="UTC"),
-    }
-    for col, default in defaults.items():
-        if col not in out.columns:
-            out[col] = default
-
-    # Normalize to one canonical reason column used by UI.
-    out["risk_reasons"] = out["risk_reasons"].fillna(out["risk_reason"]).fillna("ESTIMATED RISK (partial dataset)")
-    out["risk_score"] = out["risk_score"].fillna("LOW CONFIDENCE")
-    out["reserve_status"] = out["reserve_status"].fillna("UNKNOWN")
-    out["coin"] = out["coin"].fillna("unknown").astype(str)
-    return out
-
-
-def validate_por_history(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
-    alerts = []
-    if df is None or df.empty:
-        return pd.DataFrame(), alerts
-    out = df.copy()
-    for col, default in [("event_id", "UNKNOWN_EVENT"), ("event_label", "RESERVE_UPDATE")]:
-        if col not in out.columns:
-            out[col] = default
-    out["verified_timestamp"] = pd.to_datetime(out["verified_timestamp"], utc=True, errors="coerce")
-    out = out.dropna(subset=["coin", "verified_timestamp", "snapshot_id"]).sort_values(["coin", "verified_timestamp"])
-
-    dup_sid = out.duplicated(subset=["coin", "snapshot_id"], keep=False)
-    if dup_sid.any():
-        alerts.append("Duplicate snapshot_id per coin detected in PoR history.")
-        out = out.drop_duplicates(subset=["coin", "snapshot_id"], keep="last")
-
-    dup_ts = out.duplicated(subset=["coin", "verified_timestamp"], keep=False)
-    if dup_ts.any():
-        alerts.append("Duplicate verified_timestamp per coin detected.")
-        out = out.drop_duplicates(subset=["coin", "verified_timestamp"], keep="last")
-
-    # Strict increasing check per coin
-    bad_order = False
-    for _, g in out.groupby("coin"):
-        diffs = g["verified_timestamp"].diff().dropna()
-        if (diffs <= pd.Timedelta(0)).any():
-            bad_order = True
-            break
-    if bad_order:
-        alerts.append("Non-monotonic timestamp ordering detected in PoR events.")
-        out = out.sort_values(["coin", "verified_timestamp"])
-    return out, alerts
-
-
-def main():
-    st.set_page_config(
-        page_title="Stablecoin Risk & PoR",
-        layout="wide",
-    )
-    st.title("Stablecoin Risk Monitoring, Proof-of-Reserves & AI Summary")
-    st.caption("USDT · USDC · DAI — Monitoring peg stability, liquidity signals, PoR demo, and AI risk notes.")
-
-    # start collectors once
-    start_collector_once()
-    start_por_collector_once()
-
-    # auto-refresh
-    auto_refresh = st.sidebar.checkbox("Auto-refresh", value=True)
-    st.sidebar.write(f"Refresh every {config.UI_REFRESH_MS/1000:.1f}s")
-    if auto_refresh:
-        st_autorefresh(interval=config.UI_REFRESH_MS, key="auto_refresh")
-    window_label = st.sidebar.selectbox("Chart Window", ["1m", "5m", "15m", "1h", "All"], index=1)
-
-    history = fetch_history()
-    history["fetched_at"] = pd.to_datetime(history["fetched_at"], utc=True, errors="coerce")
-    history = history.dropna(subset=["fetched_at", "price"]).sort_values(["coin", "fetched_at"])
-    history = history.drop_duplicates(subset=["coin", "fetched_at"], keep="last")
-    history_view = filter_history_window(history, window_label)
-    metrics_df = compute_metrics(history_view)
-    risk_df = score_dataframe(metrics_df)
-
+def footer(last: datetime | None, reserves: pd.DataFrame) -> None:
+    health = data.source_health()
+    parts = []
+    for r in health.to_dict("records"):
+        parts.append(f"{SOURCE_LABELS.get(r['source'], r['source'])} {'●' if r['ok'] else '○ down'}")
+    mock = not reserves.empty and reserves["is_mock"].any()
     st.divider()
-    col_time, col_clear = st.columns([2, 1])
-    with col_time:
-        if not history.empty:
-            last_ts = history["fetched_at"].max()
-            age_seconds = (pd.Timestamp.now(tz="UTC") - last_ts).total_seconds()
-            live_status = "Live" if age_seconds <= (config.REFRESH_INTERVAL_SEC * 3) else "Stale"
-            st.write(
-                f"Market Data Status: **{live_status}**  |  Last updated: **{format_ts(pd.Series([last_ts])).iloc[0]}**"
-                f"  |  Source: **CoinGecko**  |  Window: **{window_label}**"
-            )
-            if live_status == "Stale":
-                st.warning("Collector appears stale. Keep app open and confirm internet connectivity.")
-        else:
-            st.write("Last updated at: n/a | Source: waiting for live data")
-    with col_clear:
-        if st.button("Clear local history"):
-            clear_history()
-            st.rerun()
-
-    if metrics_df is None or metrics_df.empty:
-        st.warning("No data yet. The live collector runs every 10s; leave the app open to accumulate history.")
-        st.stop()
-
-    # Overview metrics
-    section_header("Latest Risk Snapshot")
-    if risk_df is not None and not risk_df.empty:
-        latest_risk = (
-            risk_df.sort_values("fetched_at")
-            .groupby("coin", as_index=False)
-            .tail(1)
-            .reset_index(drop=True)
-        )
-        # Always render all tracked stablecoins
-        expected = pd.DataFrame({"coin": ["tether", "usd-coin", "dai"]})
-        latest_risk = expected.merge(latest_risk, on="coin", how="left")
-        latest_risk = enforce_latest_risk_schema(latest_risk)
-        cols = st.columns(len(latest_risk))
-        for col, (_, row) in zip(cols, latest_risk.iterrows()):
-            col.metric(
-                label=f"{row['coin'].upper()}",
-                value=format_risk_value(row.get("risk_score")),
-                help=format_risk_help(row.get("risk_reasons")),
-            )
-        st.markdown(
-            "\n".join(
-                [
-                    f"- **{str(row.get('coin', 'n/a')).upper()}** is **{format_risk_value(row.get('risk_score'))}** "
-                    f"because {format_risk_help(row.get('risk_reasons')) or 'no reason available'}"
-                    for _, row in latest_risk.iterrows()
-                ]
-            )
-        )
-    else:
-        st.info("Risk scores not available yet. Run `scripts/score_risk.py`.")
-
-    # Charts
-    section_header("Price & Peg Deviation")
-    col1, col2 = st.columns(2)
-
-    with col1:
-        fig_price = px.line(
-            metrics_df.sort_values("fetched_at"),
-            x="fetched_at",
-            y="price",
-            color="coin",
-            title="Price over time",
-            markers=False,
-        )
-        price_min = float(metrics_df["price"].min())
-        price_max = float(metrics_df["price"].max())
-        spread = max(price_max - price_min, 0.00005)
-        pad = spread * 0.35
-        fig_price.update_yaxes(range=[price_min - pad, price_max + pad])
-        apply_chart_theme(fig_price, "Price (USD)")
-        st.plotly_chart(fig_price, use_container_width=True)
-
-    with col2:
-        fig_peg = px.line(
-            metrics_df.sort_values("fetched_at"),
-            x="fetched_at",
-            y="peg_deviation_pct",
-            color="coin",
-            title="Peg deviation (%)",
-            markers=False,
-        )
-        peg_abs = float(metrics_df["peg_deviation_pct"].abs().max())
-        peg_bound = max(peg_abs * 1.2, 0.01)
-        fig_peg.update_yaxes(range=[-peg_bound, peg_bound])
-        apply_chart_theme(fig_peg, "% from $1")
-        st.plotly_chart(fig_peg, use_container_width=True)
-
-    section_header("Rolling Volatility")
-    vol_df = metrics_df.dropna(subset=["rolling_vol"])
-    if vol_df.empty:
-        st.info("Collecting live history for volatility calculation. It will appear automatically after enough samples.")
-    else:
-        fig_vol = px.line(
-            vol_df.sort_values("fetched_at"),
-            x="fetched_at",
-            y="rolling_vol",
-            color="coin",
-            title="Rolling volatility (std dev of returns)",
-            markers=False,
-        )
-        apply_chart_theme(fig_vol, "Std dev (returns)")
-        st.plotly_chart(fig_vol, use_container_width=True)
-
-    # PoR section
-    section_header("Proof-of-Reserves Verification Framework")
-    st.caption("PoR Status: Live Simulation with continuous snapshots | Market Data Status: Live")
-    enhanced_risk_for_ai = latest_risk.copy() if "latest_risk" in locals() else pd.DataFrame()
-    por_latest = por_latest_by_coin()
-    por_hist = por_history(limit=300)
-    if por_latest is not None and not por_latest.empty:
-        por_hist, integrity_alerts = validate_por_history(por_hist)
-        st.write("Independent reserve/liability verification per stablecoin with rolling Merkle metadata.")
-        por_latest["verified_timestamp"] = pd.to_datetime(por_latest["verified_timestamp"], utc=True, errors="coerce")
-        latest_ts = por_latest["verified_timestamp"].max()
-        st.write(f"Latest verified timestamp: **{format_ts(pd.Series([latest_ts])).iloc[0]} UTC**")
-        for a in integrity_alerts:
-            st.warning(a)
-
-        kcols = st.columns(len(por_latest))
-        for col, (_, row) in zip(kcols, por_latest.iterrows()):
-            coin = str(row.get("coin", "unknown")).upper()
-            cov = float(row.get("coverage_ratio", 0) or 0)
-            status = str(row.get("coverage_status", "UNKNOWN"))
-            sid = str(row.get("snapshot_id", "n/a"))
-            root = str(row.get("merkle_root", "n/a"))
-            col.metric(f"{coin} Coverage", f"{cov:.4f}", help=f"{status} | Snapshot: {sid} | Root: {root[:22]}...")
-
-        # coverage trend by coin
-        if por_hist is not None and not por_hist.empty:
-            por_hist["verified_timestamp"] = pd.to_datetime(por_hist["verified_timestamp"], utc=True, errors="coerce")
-            fig_cov = px.line(
-                por_hist.sort_values("verified_timestamp"),
-                x="verified_timestamp",
-                y="coverage_ratio",
-                color="coin",
-                title="Reserve Coverage Ratio Trend",
-            )
-            fig_cov.add_hline(y=1.00, line_dash="dash", line_color="red")
-            fig_cov.add_hline(y=1.02, line_dash="dot", line_color="green")
-            apply_chart_theme(fig_cov, "Coverage Ratio")
-            st.plotly_chart(fig_cov, use_container_width=True)
-
-        # reserve trend
-        if por_hist is not None and not por_hist.empty:
-            fig_res = px.line(
-                por_hist.sort_values("verified_timestamp"),
-                x="verified_timestamp",
-                y="total_reserves",
-                color="coin",
-                title="Total Reserves Trend",
-            )
-            apply_chart_theme(fig_res, "Reserves")
-            st.plotly_chart(fig_res, use_container_width=True)
-
-        # composition + anomalies
-        section_header("Reserve Composition & Alerts")
-        comp_rows = []
-        anomaly_messages = []
-        for _, row in por_latest.iterrows():
-            coin = str(row.get("coin", "unknown"))
-            comp = row.get("reserve_composition_json")
-            try:
-                comp_dict = json.loads(comp) if isinstance(comp, str) else {}
-            except Exception:
-                comp_dict = {}
-            for asset, amount in comp_dict.items():
-                comp_rows.append({"coin": coin, "asset": asset, "amount": amount})
-            raw_anom = row.get("anomaly_flags")
-            try:
-                flags = json.loads(raw_anom) if isinstance(raw_anom, str) else []
-            except Exception:
-                flags = []
-            for f in flags:
-                anomaly_messages.append(f"{coin.upper()}: {f}")
-
-        if comp_rows:
-            comp_df = pd.DataFrame(comp_rows)
-            fig_comp = px.bar(comp_df, x="coin", y="amount", color="asset", barmode="stack", title="Reserve Asset Composition")
-            apply_chart_theme(fig_comp, "Amount")
-            st.plotly_chart(fig_comp, use_container_width=True)
-
-        if anomaly_messages:
-            for msg in anomaly_messages:
-                st.warning(msg)
-        else:
-            st.success("No real-time reserve anomalies detected.")
-
-        # snapshot table
-        section_header("Reserve Snapshot History")
-        hist_cols = ["event_id", "event_label", "snapshot_id", "coin", "verified_timestamp", "merkle_root", "coverage_ratio", "coverage_status", "risk_score"]
-        st.dataframe(por_hist[hist_cols].head(60) if not por_hist.empty else pd.DataFrame())
-
-        # integrated risk for AI using per-coin coverage
-        if "latest_risk" in locals() and not latest_risk.empty:
-            por_cov = {str(r["coin"]): float(r.get("coverage_ratio", 1.0) or 1.0) for _, r in por_latest.iterrows()}
-            por_anom = {}
-            for _, r in por_latest.iterrows():
-                raw = r.get("anomaly_flags")
-                try:
-                    por_anom[str(r["coin"])] = json.loads(raw) if isinstance(raw, str) else []
-                except Exception:
-                    por_anom[str(r["coin"])] = []
-
-            integrated_rows = []
-            for _, r in latest_risk.iterrows():
-                coin = str(r.get("coin", "unknown"))
-                coverage = por_cov.get(coin, 1.0)
-                anomalies = por_anom.get(coin, [])
-                one = build_coin_risk_assessments(
-                    [{"coin": coin, "peg_deviation_pct": r.get("peg_deviation_pct", 0), "rolling_vol": r.get("rolling_vol", 0)}],
-                    coverage,
-                    anomalies,
-                )[0]
-                integrated_rows.append(one)
-            por_assess_df = pd.DataFrame(integrated_rows)
-            section_header("Integrated Risk View")
-            st.dataframe(por_assess_df)
-            enhanced_risk_for_ai = por_assess_df
-    else:
-        st.info("PoR snapshots are initializing. Keep app running for live reserve ingestion.")
-
-    # AI summary
-    section_header("AI Risk Summary")
-    if enhanced_risk_for_ai is not None and not enhanced_risk_for_ai.empty:
-        summary_text = generate_summary(enhanced_risk_for_ai)
-        st.write(summary_text)
-    else:
-        st.info("Risk data not available; cannot generate summary.")
+    st.caption(
+        " · ".join(parts + [f"Last update {fmt_age(last)}", f"Refreshes every {data.TTL}s"])
+        + (" · Reserve data partly SIMULATED" if mock else "")
+        + " · Not financial advice"
+    )
 
 
-if __name__ == "__main__":
-    main()
+@st.fragment(run_every=f"{data.TTL}s")
+def dashboard() -> None:
+    data.ensure_fresh()
+    last = data.last_update()
+    scores = data.latest_scores()
+    peg = data.peg_history(range_key)
+    reserves = data.latest_reserves()
+    ticks = data.latest_ticks()
+
+    top_line = st.container(horizontal=True)
+    top_line.caption(f"Data as of {last:%H:%M} UTC ({fmt_age(last)})" if last else "No data yet")
+    status_banner(scores, last)
+
+    cols = st.columns(len(settings.COINS))
+    for col, card in zip(cols, build_cards(scores, peg, reserves, ticks), strict=True):
+        with col:
+            kpi_card(card)
+
+    overview, por, method = st.tabs(["Overview", "Proof of Reserves", "Methodology"])
+    with overview:
+        overview_tab(scores, peg, reserves)
+    with por:
+        por_tab(reserves)
+    with method:
+        methodology_tab()
+    footer(last, reserves)
+
+
+dashboard()

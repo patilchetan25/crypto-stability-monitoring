@@ -4,41 +4,65 @@ Pydantic schemas for the FastAPI layer.
 
 from __future__ import annotations
 
-from typing import List, Optional
+from datetime import datetime
 
 from pydantic import BaseModel
 
 
-class Metric(BaseModel):
-    id: str
+class Tick(BaseModel):
+    source: str
+    price: float
+    volume_24h: float | None = None
+    market_cap: float | None = None
+    event_time: datetime
+
+
+class Score(BaseModel):
+    score: float
+    level: str
+    confidence: str
+    factors: dict
+    reasons: list[str]
+    scorer_version: str
+    computed_at: datetime
+
+
+class Coverage(BaseModel):
+    coverage_ratio: float
+    total_reserves: float
+    total_liabilities: float
+    is_mock: bool
+    attested_at: datetime
+
+
+class CoinLatest(BaseModel):
+    coin: str
     symbol: str
-    name: str
-    current_price: float
-    market_cap: float
-    total_volume: float
-    price_change_percentage_24h: float
-    fetched_at: str
-    peg_deviation: float
-    peg_deviation_pct: float
-    volume_to_mc: float
-    rolling_vol: float
+    ticks: list[Tick]
+    score: Score | None = None
+    coverage: Coverage | None = None
 
 
-class Risk(BaseModel):
-    id: str
-    risk_score: str
-    risk_reasons: str
-    fetched_at: str
+class HistoryPoint(BaseModel):
+    time: datetime
+    score: float | None = None
+    level: str | None = None
 
 
-class PorRootResponse(BaseModel):
-    root: str
+class PorLatest(BaseModel):
+    coin: str
+    source: str
+    merkle_root: str
     record_count: int
+    records: list[dict]
+    coverage_ratio: float
+    is_mock: bool
+    attested_at: datetime
 
 
 class PorVerifyRequest(BaseModel):
     record: dict
-    proof: List[dict]
+    proof: list[dict]
     root: str
 
 
@@ -46,6 +70,9 @@ class PorVerifyResponse(BaseModel):
     verified: bool
 
 
-class AiSummary(BaseModel):
-    summary: str
-    generated_from: List[str]
+class AlertOut(BaseModel):
+    coin: str
+    kind: str
+    severity: str
+    message: str
+    created_at: datetime
