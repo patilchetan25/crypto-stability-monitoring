@@ -1,0 +1,47 @@
+# Risk scorer parameters. Bump scorer_version whenever weights or thresholds change;
+# every stored risk score records the version that produced it.
+scorer_version: v1
+
+# Factor weights (points out of 100). Missing factors are dropped and the
+# remaining weights are rescaled, with confidence lowered.
+weights:
+  peg: 40
+  coverage: 25
+  volatility: 15
+  liquidity: 10
+  anomaly: 10
+
+# Raw value at which each factor saturates to 1.0.
+normalization:
+  peg_pct: 1.0             # |price - 1| in percent
+  coverage_healthy: 1.02   # coverage >= this contributes 0
+  coverage_floor: 0.97     # coverage <= this contributes 1
+  volatility: 0.01         # std of per-sample returns
+  liquidity_healthy: 0.005 # 24h volume / market cap >= this contributes 0
+  divergence_pct: 0.5      # max spread between price sources, percent
+
+levels:
+  medium: 30
+  high: 60
+
+# Crossing any critical threshold forces score >= critical.score.
+critical:
+  score: 75
+  peg_pct: 1.0
+  coverage: 1.0
+
+volatility:
+  window: 20
+  min_periods: 5
+
+alerts:
+  source_divergence_pct: 0.3
+  reserve_drop_pct: 5.0
+  reserve_spike_pct: 8.0
+  dedupe_minutes: 60
+
+# Backtest quality gate (enforced in CI by tests/test_backtest.py).
+backtest_gate:
+  depeg_threshold_pct: 1.0   # onset = first sample with |deviation| >= this
+  max_detection_lag_hours: 1
+  max_false_alert_rate: 0.02 # share of calm-window samples scored HIGH

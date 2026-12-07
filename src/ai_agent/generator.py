@@ -1,109 +1,78 @@
 """
 AI summary generator for stablecoin risk.
 
-Uses OpenAI API if OPENAI_API_KEY is set; otherwise falls back to a deterministic summary.
+Uses OpenAI if OPENAI_API_KEY is set; otherwise (or on any error) falls back to
+a deterministic summary built from the same inputs.
 """
 
 from __future__ import annotations
 
+import logging
 import os
-from typing import List
 
 import pandas as pd
+
+from src import settings
 
 try:
     from openai import OpenAI
 except Exception:  # pragma: no cover - allow environments without openai installed
     OpenAI = None  # type: ignore
 
+logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = """You are an institutional risk analyst. Summarize stablecoin risk concisely.
 - Tone: factual, concise, no hype, no investment advice.
-- Include a one-line overall view, then per-asset bullets (if multiple).
-- Use terms like 'low', 'medium', 'high risk' consistent with inputs.
+- Start with a one-line overall view, then one bullet per asset.
+- Use only the provided inputs; use 'low', 'medium', 'high risk' consistent with them.
+- If confidence is LOW, say which inputs are missing.
 """
 
 
-def _safe_text(value, default: str, upper: bool = False) -> str:
-    if value is None or pd.isna(value):
-        text = default
-    else:
-        text = str(value).strip()
-        if not text:
-            text = default
-    return text.upper() if upper else text
-
-
-def _get_coin_value(row: pd.Series):
-    # Support current schema (`coin`) and legacy schema (`id`).
-    return row.get("coin") if row.get("coin") is not None else row.get("id")
-
-
-def _deterministic_summary(df: pd.DataFrame) -> str:
-    if df.empty:
-        return "No risk data available."
-    print("Available columns:", list(df.columns))
-    parts = []
-    for _, row in df.iterrows():
-        coin = _safe_text(_get_coin_value(row), "UNKNOWN", upper=True)
-        risk_score = _safe_text(row.get("risk_score"), "UNKNOWN", upper=True)
-        risk_reason = _safe_text(row.get("risk_reasons"), "No reason provided", upper=False)
-        reserve_status = _safe_text(row.get("reserve_status"), "N/A", upper=True)
-        vol_status = _safe_text(row.get("volatility_status"), "N/A", upper=True)
-        peg_status = _safe_text(row.get("peg_status"), "N/A", upper=True)
-        parts.append(
-            f"{coin}: {risk_score}\n"
-            f"Reason:\n"
-            f"- {risk_reason}\n"
-            f"- Reserve status: {reserve_status}\n"
-            f"- Volatility status: {vol_status}\n"
-            f"- Peg status: {peg_status}"
+def _lines(scores: pd.DataFrame) -> list[str]:
+    out = []
+    for r in scores.sort_values("score", ascending=False).to_dict("records"):
+        symbol = settings.SYMBOLS.get(r.get("coin"), str(r.get("coin", "UNKNOWN")).upper())
+        reasons = "; ".join(r.get("reasons") or []) or "no notable drivers"
+        out.append(
+            f"{symbol}: {r.get('level', 'UNKNOWN')} risk (score {r.get('score', 0):.0f}/100, "
+            f"confidence {r.get('confidence', 'N/A')}) - {reasons}"
         )
-    return "\n".join(parts)
+    return out
 
 
-def generate_summary(df: pd.DataFrame) -> str:
-    """
-    Generate a short institutional-style summary from risk scores.
-    Falls back to deterministic text if OpenAI is unavailable or errors occur.
-    """
-    if df.empty:
+def _deterministic_summary(scores: pd.DataFrame) -> str:
+    lines = _lines(scores)
+    worst = scores["level"].map({"LOW": 0, "MEDIUM": 1, "HIGH": 2}).max()
+    overall = {
+        0: "All tracked stablecoins look stable.",
+        1: "Some stablecoins show elevated risk.",
+        2: "At least one stablecoin is at high risk.",
+    }.get(worst, "Risk status unavailable.")
+    return overall + "\n" + "\n".join(f"- {line}" for line in lines)
+
+
+def generate_summary(scores: pd.DataFrame) -> str:
+    """Short institutional-style summary from the latest risk scores."""
+    if scores is None or scores.empty:
         return "No risk data available."
-
-    # Fallback if OpenAI client not available or no API key
     api_key = os.getenv("OPENAI_API_KEY")
     if OpenAI is None or not api_key:
-        return _deterministic_summary(df)
-
-    client = OpenAI(api_key=api_key)
-    print("Available columns:", list(df.columns))
-    content_lines: List[str] = []
-    for _, row in df.iterrows():
-        coin = _safe_text(_get_coin_value(row), "UNKNOWN", upper=True)
-        risk_score = _safe_text(row.get("risk_score"), "UNKNOWN", upper=False)
-        risk_reason = _safe_text(row.get("risk_reasons"), "No reason provided", upper=False)
-        reserve_status = _safe_text(row.get("reserve_status"), "N/A", upper=False)
-        vol_status = _safe_text(row.get("volatility_status"), "N/A", upper=False)
-        peg_status = _safe_text(row.get("peg_status"), "N/A", upper=False)
-        content_lines.append(
-            f"- {coin} | risk: {risk_score} | reason: {risk_reason} | reserve_status: {reserve_status} | "
-            f"volatility_status: {vol_status} | peg_status: {peg_status}"
-        )
-    user_prompt = "Summarize the following stablecoin risk assessments:\n" + "\n".join(content_lines)
-
+        return _deterministic_summary(scores)
     try:
-        resp = client.responses.create(
-            model="gpt-4.1-mini",
+        resp = OpenAI(api_key=api_key).responses.create(
+            model=settings.OPENAI_MODEL,
             input=[
                 {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": user_prompt},
+                {"role": "user", "content": "Latest stablecoin risk assessments:\n" + "\n".join(_lines(scores))},
             ],
-            max_output_tokens=180,
+            max_output_tokens=250,
             temperature=0.2,
         )
-        return resp.output[0].content[0].text  # type: ignore
-    except Exception:
-        return _deterministic_summary(df)
+        return resp.output_text
+    except Exception as exc:
+        logger.warning("LLM summary failed, using deterministic fallback: %s", exc)
+        return _deterministic_summary(scores)
 
 
 __all__ = ["generate_summary"]

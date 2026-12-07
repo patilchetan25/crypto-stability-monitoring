@@ -1,0 +1,12 @@
+# Light/dark follows the viewer's system setting; only the accent is customized.
+[theme.light]
+primaryColor = "#0077BB"
+
+[theme.dark]
+primaryColor = "#4C9FE0"
+
+[server]
+headless = true
+
+[browser]
+gatherUsageStats = false
